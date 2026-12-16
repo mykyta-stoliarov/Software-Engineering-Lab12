@@ -1,0 +1,57 @@
+flowchart TB
+    U([Web / Mobile client])
+    CDN[CDN edge<br/>static JS/CSS, posters, trailers,<br/>hall SVG schemes, waiting-room page]
+    S3[(Object storage<br/>media origin)]
+    GW[API Gateway<br/>TLS, WAF, rate limit per IP/user,<br/>JWT auth, queue-token check]
+    VQ[Virtual Queue Service<br/>positions, ETA, signed access tokens]
+    RQ[(Redis<br/>queue sorted set)]
+    LB[L7 Load Balancer<br/>Least Connections, health checks]
+
+    subgraph APP [Stateless application pool - horizontal autoscaling]
+        CAT[Catalog Service<br/>films, schedule, cinemas]
+        BOOK[Booking / Seat Service<br/>seat map, hold, confirm]
+        PAY[Payment Service<br/>Idempotency-Key]
+        HIST[Order History Service]
+        SWEEP[Hold expiry sweeper]
+    end
+
+    RC[(Redis Cluster cache<br/>consistent hashing, 16384 slots<br/>catalog TTL 5 min, seat map TTL 2 s)]
+    CDB[(Catalog DB PostgreSQL<br/>primary + read replicas)]
+
+    subgraph SEATS [Seat DB - sharded by hash of session_id]
+        SH1[(Shard 1<br/>primary + 2 replicas)]
+        SH2[(Shard 2<br/>primary + 2 replicas)]
+        SHN[(Shard 16<br/>primary + 2 replicas)]
+    end
+
+    PDB[(Payments DB)]
+    PSP{{Payment provider}}
+    K[[Kafka<br/>SeatHeld, TicketSold,<br/>HoldExpired]]
+    NOTIF[Notification Service<br/>e-ticket QR, e-mail, push]
+    HDB[(Order history read model)]
+
+    U -->|static, media| CDN
+    CDN -->|cache miss| S3
+    U -->|HTTPS API| GW
+    GW -->|no token for premiere| VQ
+    VQ --> RQ
+    GW -->|valid token| LB
+    LB --> CAT
+    LB --> BOOK
+    LB --> PAY
+    LB --> HIST
+    CAT -->|cache-aside| RC
+    CAT --> CDB
+    BOOK -->|seat map read| RC
+    BOOK -->|conditional UPDATE| SH1
+    BOOK --> SH2
+    BOOK --> SHN
+    SWEEP --> SH1
+    PAY --> PDB
+    PAY -->|charge, refund| PSP
+    PAY -->|PaymentCaptured| BOOK
+    BOOK -->|outbox events| K
+    K --> NOTIF
+    K -->|seat map refresh| RC
+    K --> HDB
+    HIST --> HDB
